@@ -4,7 +4,7 @@ Sparse Attention Decoding — SM100, h_q=128
 Decoding kernel for 128 query heads and d_qk = 576 (512 NoPE + 64 RoPE), derived from the decode path of
 sm100/prefill/sparse/fwd_for_small_topk/head128 (2-CTA cluster, dual GEMM). Each token row holds the fp8 NoPE
 part with its ue8m0 scales, then the bf16 RoPE part. Each CTA dequantizes its half of the NoPE part, and TMA
-copies its half of the RoPE part into SMEM as is.
+copies its half of the RoPE part as is into separate RoPE buffers.
 
 Template parameters:
   FWD_MODE — Forward mode (Decode / DecodeWithSplitKV)
@@ -91,8 +91,13 @@ KernelTemplate<FWD_MODE, MODEL_TYPE>::sparse_attn_fwd_kernel_devfunc(const Spars
     } else if (warp_idx == 3 && elect_one_sync()) {
         CUTE_UNROLL
         for (int i = 0; i < NUM_K_BUFS; ++i) {
-            smem.bar_KV_full[i].init((128/32)*2+1);  // Dequant warps of both CTAs, and the UMMA thread (which also expects the RoPE bytes)
+            smem.bar_KV_full[i].init((128/32)*2+1);
             smem.bar_KV_empty[i].init(1);
+        }
+        CUTE_UNROLL
+        for (int i = 0; i < NUM_ROPE_BUFS; ++i) {
+            smem.bar_rope_full[i].init(1);  // The UMMA thread, which also expects the RoPE bytes of both CTAs
+            smem.bar_rope_empty[i].init(1);
         }
         CUTE_UNROLL
         for (int i = 0; i < NUM_INDEX_BUFS; ++i) {
@@ -432,7 +437,7 @@ KernelTemplate<FWD_MODE, MODEL_TYPE>::sparse_attn_fwd_kernel_devfunc(const Spars
                 dequant.run(
                     raw_k_buf_idx == 0 ? raw_0 : raw_1,
                     raw_k_buf_idx == 0 ? raw_0 : raw_1,
-                    cute::cast_smem_ptr_to_uint(smem.K[k_buf_idx].nope.data()),
+                    cute::cast_smem_ptr_to_uint(smem.K[k_buf_idx].data()),
                     [&] { smem.bar_KV_empty[k_buf_idx].wait(k_bar_phase^1); }
                 );
 
@@ -472,22 +477,26 @@ KernelTemplate<FWD_MODE, MODEL_TYPE>::sparse_attn_fwd_kernel_devfunc(const Spars
                 // Issue P = Q K^T
                 auto issue_P = [&](int k, int rs_offset) {
                     auto [k_buf_idx, k_bar_phase] = rs.offset_by(rs_offset).get<NUM_K_BUFS>();
+                    auto [rope_buf_idx, rope_bar_phase] = rs.offset_by(rs_offset).get<NUM_ROPE_BUFS>();
                     auto [_, bar_phase] = rs.offset_by(rs_offset).get<1>();
                     smem.bar_P_empty.wait(bar_phase^1);
-                    smem.bar_KV_full[k_buf_idx].arrive_and_expect_tx(B_TOPK*D_ROPE*sizeof(bf16));    // RoPE parts of both CTAs
+                    smem.bar_KV_full[k_buf_idx].arrive();
+                    smem.bar_rope_full[rope_buf_idx].arrive_and_expect_tx(B_TOPK*D_ROPE*sizeof(bf16));    // RoPE parts of both CTAs
                     smem.bar_KV_full[k_buf_idx].wait(k_bar_phase);
+                    smem.bar_rope_full[rope_buf_idx].wait(rope_bar_phase);
                     ku::tcgen05_after_thread_sync();
                     Tensor sK_nope = make_tensor(
-                        make_smem_ptr(smem.K[k_buf_idx].nope.data()),
+                        make_smem_ptr(smem.K[k_buf_idx].data()),
                         ku::make_umma_canonical_k_major_layout<B_TOPK, D_NOPE/2, 128>()
                     );
                     Tensor sK_rope = make_tensor(
-                        make_smem_ptr(smem.K[k_buf_idx].rope.data()),
+                        make_smem_ptr(smem.K_rope[rope_buf_idx].data()),
                         ku::make_umma_canonical_k_major_layout<B_TOPK, D_ROPE/2, 64>()
                     );
                     ku::utcmma_ts(tiled_mma_P, tQ_nope, sK_nope, tP, true);
                     ku::utcmma_ts(tiled_mma_P, tQ_rope, sK_rope, tP, false);
                     ku::umma_arrive_multicast_2x1SM_noelect(smem.bar_QK_done, 1|2);
+                    ku::umma_arrive_multicast_2x1SM_noelect(smem.bar_rope_empty[rope_buf_idx], 1|2);
                 };
 
                 // Issue O += S V
@@ -504,7 +513,7 @@ KernelTemplate<FWD_MODE, MODEL_TYPE>::sparse_attn_fwd_kernel_devfunc(const Spars
                         ku::make_umma_canonical_k_major_layout<H_Q/2, B_TOPK, 0>()
                     );
                     Tensor sV = make_tensor(
-                        make_smem_ptr(smem.K[k_buf_idx].nope.data()),
+                        make_smem_ptr(smem.K[k_buf_idx].data()),
                         ku::make_umma_canonical_mn_major_layout<D_V/2, B_TOPK, 128>()
                     );
                     ku::utcmma_ss(tiled_mma_O, sS, sV, tO, k == args.start_block_idx);
@@ -628,20 +637,20 @@ KernelTemplate<FWD_MODE, MODEL_TYPE>::sparse_attn_fwd_kernel_devfunc(const Spars
                 }
             });
         } else if (warp_idx == 11) {
-            // KV RoPE producer: the leader copies this CTA's half of the RoPE part into the K buffer, which completes on CTA0's bar_KV_full
+            // KV RoPE producer: the leader copies this CTA's half of the RoPE part into a RoPE buffer, which completes on CTA0's bar_rope_full
             if (elect_one_sync()) {
                 run_outer_loop([&](const OuterloopArgs &args) {
                     CUTE_NO_UNROLL
                     for (int block_idx = args.start_block_idx; block_idx < args.end_block_idx; ++block_idx) {
-                        auto [k_buf_idx, k_bar_phase] = rs.get<NUM_K_BUFS>();
+                        auto [rope_buf_idx, rope_bar_phase] = rs.get<NUM_ROPE_BUFS>();
                         auto [index_buf_idx, index_bar_phase] = rs.get<NUM_INDEX_BUFS>();
                         smem.bar_valid_coord_full[index_buf_idx].wait(index_bar_phase);
-                        smem.bar_KV_empty[k_buf_idx].wait(k_bar_phase^1);
+                        smem.bar_rope_empty[rope_buf_idx].wait(rope_bar_phase^1);
                         CUTE_UNROLL
                         for (int row = 0; row < B_TOPK; row += 4) {
                             ku::tma_gather4_cta_group_2<true>(
-                                &tma_params.tensor_map_kv_rope, smem.bar_KV_full[k_buf_idx],
-                                smem.K[k_buf_idx].rope.data() + row*(D_ROPE/2), cta_idx*(D_ROPE/2),
+                                &tma_params.tensor_map_kv_rope, smem.bar_rope_full[rope_buf_idx],
+                                smem.K_rope[rope_buf_idx].data() + row*(D_ROPE/2), cta_idx*(D_ROPE/2),
                                 *(int4*)(smem.tma_coord[index_buf_idx] + row),
                                 (int64_t)TMA::CacheHintSm90::EVICT_FIRST);
                         }

@@ -47,6 +47,8 @@ static constexpr int NUM_WORKER_THREADS = (128 + 128 + 1 + 32 + 32 + 1 + 128)*2 
 // 2 (half-)KV buffers with two raw KV buffers
 static constexpr int NUM_K_BUFS = 2;
 static constexpr int NUM_RAW_K_BUFS = 2;
+// The RoPE part has its own buffers: QK^T is its only reader, so it is refilled without waiting for SV
+static constexpr int NUM_ROPE_BUFS = 2;
 static constexpr int NUM_INDEX_BUFS = 4;
 
 // CTA0 gathers raw and stages scales separately; CTA1 gathers raw + trailing scales.
@@ -82,10 +84,8 @@ struct tmem_cols {
 };
 
 struct SharedMemoryPlan {
-    struct {
-        array_aligned<bf16, B_TOPK*(D_NOPE/2)> nope;    // Dequantized by the dequant warpgroup, SW128
-        array_aligned<bf16, B_TOPK*(D_ROPE/2)> rope;    // Copied from the KV cache by TMA, SW64
-    } K[NUM_K_BUFS];
+    array_aligned<bf16, B_TOPK*(D_NOPE/2)> K[NUM_K_BUFS];               // NoPE, dequantized by the dequant warpgroup, SW128
+    array_aligned<bf16, B_TOPK*(D_ROPE/2)> K_rope[NUM_ROPE_BUFS];       // RoPE, copied from the KV cache by TMA, SW64
     array_aligned<bf16, (H_Q/2)*B_TOPK> S;
     array_aligned<bf16, (H_Q/2)*D_NOPE> Q; // Will be output for epilogue
     array_aligned<bf16, (H_Q/2)*D_ROPE> Q_rope;
@@ -99,6 +99,7 @@ struct SharedMemoryPlan {
     transac_bar_t bar_sQ_full, bar_tQ_empty, bar_tQ_full;
     transac_bar_t bar_tOut_full, bar_tOut_empty;
     transac_bar_t bar_KV_full[NUM_K_BUFS], bar_KV_empty[NUM_K_BUFS];
+    transac_bar_t bar_rope_full[NUM_ROPE_BUFS], bar_rope_empty[NUM_ROPE_BUFS];
     transac_bar_t bar_P_empty;
     transac_bar_t bar_QK_done, bar_SV_done;
     transac_bar_t bar_S_O_full;
