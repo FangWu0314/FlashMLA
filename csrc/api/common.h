@@ -209,6 +209,13 @@ inline ModelType detect_kv_cache_format_for_headdim_512(int bytes_per_token) {
         kv_cache_bytes_per_token(ModelType::V41_FP4), " (V4.1 fp4)");
 }
 
+// The format of a paged quantized KV cache with d_qk = 576 (K3.1 MX), detected by bytes_per_token (kv.size(3))
+inline ModelType detect_kv_cache_format_for_headdim_576(int bytes_per_token) {
+    STD_TORCH_CHECK(bytes_per_token == kv_cache_bytes_per_token(ModelType::K31), "Unsupported bytes_per_token for d_qk=576: ", bytes_per_token, ". Expected ",
+        kv_cache_bytes_per_token(ModelType::K31), " (K3.1 MX)");
+    return ModelType::K31;
+}
+
 // Dispatches runtime (kv, extra_kv) format pair
 template<typename... Pairs, typename Fn>
 inline void dispatch_kv_formats(KVFormatPairs<Pairs...>, ModelType kv, ModelType extra_kv, Fn &&fn) {

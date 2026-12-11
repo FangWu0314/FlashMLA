@@ -19,12 +19,30 @@ struct KVCacheFormat {
     static constexpr int BYTES_PER_TOKEN = QUANT_BYTES + NUM_SCALES_EACH_TOKEN;   // 528 / 288
 };
 
-// A CTA's contiguous share of a token. In a pair, CTA0 loads its scales separately;
+// Each K3.1 MX token stores [512 B e4m3 NoPE, 16 B ue8m0 scales, 128 B bf16 RoPE]: the quantized part has the
+// V4.1 fp8 layout, and the RoPE dims follow it unquantized.
+template<>
+struct KVCacheFormat<ModelType::K31> {
+    static constexpr ModelType MODEL_TYPE = ModelType::K31;
+    static constexpr bool IS_FP4 = false;
+    static constexpr int D_QK = 576;
+    static constexpr int D_ROPE = 64;
+    static constexpr int D_NOPE = D_QK - D_ROPE;
+    static constexpr int D_FP4 = 0;
+    static constexpr int D_FP8 = D_NOPE;
+    static constexpr int QUANT_TILE_SIZE = 32;
+    static constexpr int NUM_SCALES_EACH_TOKEN = D_FP8 / QUANT_TILE_SIZE;             // 16
+    static constexpr int QUANT_BYTES = D_FP8;
+    static constexpr int ROPE_OFFSET = QUANT_BYTES + NUM_SCALES_EACH_TOKEN;           // 528
+    static constexpr int BYTES_PER_TOKEN = ROPE_OFFSET + D_ROPE * 2;                  // 656
+};
+
+// A CTA's contiguous share of a token's quantized part. In a pair, CTA0 loads its scales separately;
 // CTA1's TMA view includes the trailing scales. Shared-memory padding is kernel-specific.
 template<typename F, int NUM_CTAS, int CTA>
 struct KVCachePart : F {
     static_assert((NUM_CTAS == 1 || NUM_CTAS == 2) && 0 <= CTA && CTA < NUM_CTAS);
-    static constexpr int QUANT_DIMS = F::D_QK / NUM_CTAS;
+    static constexpr int QUANT_DIMS = (F::D_FP8 + F::D_FP4) / NUM_CTAS;
     static constexpr int QUANT_BYTES = F::QUANT_BYTES / NUM_CTAS;
     static constexpr int NUM_SCALES = F::NUM_SCALES_EACH_TOKEN / NUM_CTAS;
     static constexpr int RAW_TOKEN_OFFSET = CTA * QUANT_BYTES;
@@ -39,6 +57,7 @@ constexpr int kv_cache_bytes_per_token(ModelType mt) {
     switch (mt) {
         case ModelType::V41: return KVCacheFormat<ModelType::V41>::BYTES_PER_TOKEN;
         case ModelType::V41_FP4: return KVCacheFormat<ModelType::V41_FP4>::BYTES_PER_TOKEN;
+        case ModelType::K31: return KVCacheFormat<ModelType::K31>::BYTES_PER_TOKEN;
     }
     return 0;
 }
