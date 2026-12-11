@@ -44,7 +44,7 @@ public:
 #ifdef FLASH_MLA_IS_BUILD_ON_CUDA
 
 #include "cuda_kernels/sm100/decode/sparse/head64/kernel.h"
-#include "cuda_kernels/sm100/decode/sparse/head128/kernel.h"
+#include "cuda_kernels/sm100/decode/sparse/head96_k31/kernel.h"
 #include "cuda_kernels/sm100/prefill/sparse/fwd_for_small_topk/head128/phase1.h"
 #include "cuda_kernels/smxx/decode/get_decoding_sched_meta/get_decoding_sched_meta.h"
 #include "cuda_kernels/smxx/decode/combine/combine.h"
