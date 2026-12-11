@@ -60,6 +60,10 @@ CUDA_KERNEL_SOURCES = [
     "csrc/cuda_kernels/sm100/decode/sparse/head64/instantiations/v41fp4_h64.cu",
     "csrc/cuda_kernels/sm100/decode/sparse/head64/instantiations/v41fp4_h64_no_split.cu",
 
+    # sm100 sparse decode (head 128, d_qk 576, with and without split-KV, on the K3.1 MX cache)
+    "csrc/cuda_kernels/sm100/decode/sparse/head96_k31/instantiations/k31_h128.cu",
+    "csrc/cuda_kernels/sm100/decode/sparse/head96_k31/instantiations/k31_h128_no_split.cu",
+
     # Fused Norm + RoPE + Core Attn + RoPE + Cast: 6 instantiations per head count
     # (V4.1 fp8 prefill, V4.1 fp8 decode and V4.1 fp4 decode, each with and without q norm)
     *[f"csrc/cuda_kernels/sm100/prefill/sparse/fused_norm_rope_attn_rope_cast_fwd/core_attn/instantiations/{model}_h{h}_{mode}_{norm}.cu"

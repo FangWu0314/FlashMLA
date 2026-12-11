@@ -76,7 +76,7 @@ def flash_mla_with_kvcache(
 
     Arguments:
         q: (batch_size, seq_len_q, num_heads_q, head_dim). bfloat16. `head_dim` must be 512 and
-                `num_heads_q` must be 64 or 128.
+                `num_heads_q` must be 64 or 128, or `head_dim` must be 576 (K3.1) and `num_heads_q` must be 128.
         k_cache: (num_blocks, page_block_size, num_heads_k, bytes_per_token).
                 dtype must be torch.float8_e4m3fn, torch.int8 or torch.uint8, and `num_heads_k`
                 must be 1 (only MQA is supported).
@@ -116,6 +116,11 @@ def flash_mla_with_kvcache(
             - V4.1 (528 Bytes per token): the raw data is 512 float8_e4m3 values, i.e. all 512 dimensions are quantized, including the 64 RoPE ones, so there is no bfloat16 part; the trailing scales are 16 Bytes of float8_e8m0 values, each covering 32 consecutive float8_e4m3 values.
             - V4.1 fp4 (288 Bytes per token): the raw data is 256 Bytes containing 512 e2m1 values (2 values per byte, the even-indexed one in the low nibble); the trailing scales are 32 Bytes of float8_e4m3 values, each covering 16 consecutive e2m1 values.
         See tests/quant.py for quantization and dequantization details.
+
+    For Kimi K3.1 (MX KV cache):
+        head_dim should be 576 (512 NoPE + 64 RoPE) while head_dim_v should be 512; extra_k_cache is not supported.
+        Each token takes 656 Bytes: 512 float8_e4m3 NoPE values, 16 Bytes of float8_e8m0 scales (each covering
+        32 consecutive NoPE values), then the 64 RoPE values in bfloat16.
 
     Return:
         out: (batch_size, seq_len_q, num_heads_q, head_dim_v).
