@@ -42,7 +42,8 @@ using stream_t = aclrtStream;
 
 enum class ModelType {
     V41,    // DeepSeek V4.1 (d_qk=512, RoPE fp8, tile_size=32)
-    V41_FP4     // DeepSeek V4.1 (d_qk=512, fp4 e2m1, tile_size=16, e4m3 scales)
+    V41_FP4,    // DeepSeek V4.1 (d_qk=512, fp4 e2m1, tile_size=16, e4m3 scales)
+    K31     // Kimi K3.1 MX (d_qk=576, NoPE fp8 with ue8m0 scales, tile_size=32, RoPE bf16)
 };
 
 enum class SparseAttnFwdMode {

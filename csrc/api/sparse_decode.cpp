@@ -15,6 +15,7 @@ static constexpr SparseAttnFwdMode get_decode_fwd_mode() {
 enum class SparseDecodeFeatures : int {
     HEAD_64,
     HEAD_128,
+    HEAD_DIM_576,
 
     ATTN_SINK,
     TOPK_LENGTH,
@@ -43,6 +44,7 @@ public:
 #ifdef FLASH_MLA_IS_BUILD_ON_CUDA
 
 #include "cuda_kernels/sm100/decode/sparse/head64/kernel.h"
+#include "cuda_kernels/sm100/decode/sparse/head128/kernel.h"
 #include "cuda_kernels/sm100/prefill/sparse/fwd_for_small_topk/head128/phase1.h"
 #include "cuda_kernels/smxx/decode/get_decoding_sched_meta/get_decoding_sched_meta.h"
 #include "cuda_kernels/smxx/decode/combine/combine.h"
@@ -115,6 +117,43 @@ protected:
         dispatch_kv_formats(SupportedKVFormats{}, params.model_type, params.extra_model_type, [&]<ModelType MODEL_TYPE, ModelType EXTRA_MODEL_TYPE>() {
             DISPATCH_BOOLEAN_FLAG(params.enable_split_kv, ENABLE_SPLIT_KV, ([&]() {
                 sm100::prefill::sparse_fwd_for_small_topk::head128::run_sparse_fwd_for_small_topk_phase1_kernel<get_decode_fwd_mode<ENABLE_SPLIT_KV>(), MODEL_TYPE, EXTRA_MODEL_TYPE>(hotfixed_params);
+            }));
+        });
+    }
+};
+
+
+// An implementation for d_qk = 576 head128 sparse decoding (K3.1 MX KV cache)
+class SparseDecode_Sm100_Head128_K31_Impl : public SparseDecodeImplBase {
+    DECLARE_SUPPORTED_FEATURES(
+        SparseDecodeFeatures::HEAD_128,
+        SparseDecodeFeatures::HEAD_DIM_576,
+        SparseDecodeFeatures::ATTN_SINK,
+        SparseDecodeFeatures::TOPK_LENGTH,
+        SparseDecodeFeatures::BATCH_INVARIANT
+    )
+    using SupportedKVFormats = KVFormatPairs<KVFormatPair<ModelType::K31>>;
+
+public:
+    SparseDecodeImplMeta get_meta(int h_q, int s_q) override {
+        Arch arch = Arch();
+        return {
+            std::max(arch.num_sms / s_q / 2, 1),
+            3,  // TODO Tune
+            64
+        };
+    }
+
+protected:
+    void run_(const SparseAttnDecodeParams &params, const std::vector<FeatureT> &required_features) override {
+        SparseAttnDecodeParams hotfixed_params = params;
+        if (params.s_q == 1 && params.b > 1) {
+            // Same as SparseDecode_Sm100_Head128_Impl
+            hotfixed_params.stride_q_s_q = hotfixed_params.stride_q_b;
+        }
+        dispatch_kv_formats(SupportedKVFormats{}, params.model_type, params.extra_model_type, [&]<ModelType MODEL_TYPE, ModelType EXTRA_MODEL_TYPE>() {
+            DISPATCH_BOOLEAN_FLAG(params.enable_split_kv, ENABLE_SPLIT_KV, ([&]() {
+                sm100::decode::sparse::head96_k31::run_flash_splitkv_mla_fp8_sparse_kernel<get_decode_fwd_mode<ENABLE_SPLIT_KV>(), MODEL_TYPE>(hotfixed_params);
             }));
         });
     }
@@ -234,7 +273,7 @@ sparse_decode_fwd(
     STD_TORCH_CHECK(s_q > 0);
     STD_TORCH_CHECK(h_q > 0);
     STD_TORCH_CHECK(h_kv == 1, "Currently only MQA (i.e. h_kv == 1) is supported for sparse decoding");
-    STD_TORCH_CHECK(d_qk == 512, "Only head_size_k == 512 is supported for sparse decoding");
+    STD_TORCH_CHECK(d_qk == 512 || d_qk == 576, "Only head_size_k == 512 or 576 is supported for sparse decoding");
     STD_TORCH_CHECK(d_v == 512, "Only head_size_v == 512 is supported for sparse decoding");
     STD_TORCH_CHECK(topk > 0);
 
@@ -288,8 +327,9 @@ sparse_decode_fwd(
     // Check shape
     KU_CHECK_SHAPE(q, b, s_q, h_q, d_qk);
     // The formats of `kv` and `extra_kv`
-    ModelType model_type = detect_kv_cache_format_for_headdim_512(kv.size(3));
-    ModelType extra_model_type = have_extra_kcache ? detect_kv_cache_format_for_headdim_512(extra_kv->size(3)) : model_type;
+    auto detect_kv_cache_format = d_qk == 576 ? detect_kv_cache_format_for_headdim_576 : detect_kv_cache_format_for_headdim_512;
+    ModelType model_type = detect_kv_cache_format(kv.size(3));
+    ModelType extra_model_type = have_extra_kcache ? detect_kv_cache_format(extra_kv->size(3)) : model_type;
     STD_TORCH_CHECK(model_type != ModelType::V41_FP4, "The fp4 KV cache is only supported as extra_kv");
     STD_TORCH_CHECK(is_valid_kv_format_pair(model_type, extra_model_type), "invalid kv format pair, ", get_dynamic_enum_name(model_type), " and ", get_dynamic_enum_name(extra_model_type));
     KU_CHECK_SHAPE(kv, num_blocks, page_block_size, h_kv, kv_cache_bytes_per_token(model_type));
@@ -316,6 +356,9 @@ sparse_decode_fwd(
     } else {
         STD_TORCH_CHECK(false, "Unsupported h_q: ", h_q);
     }
+    if (d_qk == 576) {
+        features.push_back(SparseDecodeFeatures::HEAD_DIM_576);
+    }
     if (have_attn_sink) {
         features.push_back(SparseDecodeFeatures::ATTN_SINK);
     }
@@ -334,7 +377,9 @@ sparse_decode_fwd(
 
     SparseDecodeImplBase* impl;
 #ifdef FLASH_MLA_IS_BUILD_ON_CUDA
-    if (h_q == 64) {
+    if (d_qk == 576) {
+        impl = new SparseDecode_Sm100_Head128_K31_Impl();
+    } else if (h_q == 64) {
         impl = new SparseDecode_Sm100_Head64_Impl();
     } else {
         impl = new SparseDecode_Sm100_Head128_Impl();
