@@ -20,30 +20,32 @@ struct KernelTemplate {
 
 static_assert(is_decode_v<FWD_MODE>);
 
-static constexpr int D_QK = 512;
-
 struct TmaParams {
-    CUtensorMap tensor_map_q;
+    CUtensorMap tensor_map_q;       // NoPE part of Q
+    CUtensorMap tensor_map_q_rope;  // RoPE part of Q
     CUtensorMap tensor_map_o;
     CUtensorMap tensor_map_o_accum;
-    CUtensorMap tensor_map_kv_quant_part[2];        // One map per CTA: each CTA of the pair gathers its half of the token
+    CUtensorMap tensor_map_kv_quant_part[2];        // One map per CTA: each CTA of the pair gathers its half of the token's NoPE part
+    CUtensorMap tensor_map_kv_rope;  // The bf16 RoPE part of the tokens, read by both CTAs
 };
 
 using KVFormat = KVCacheFormat<MODEL_TYPE>;         // Format of `kv`
-static_assert(KVFormat::D_QK == D_QK);
 
-static constexpr int D_Q = D_QK;
-static constexpr int D_K = D_QK;
+// Q and K are [NoPE (fp8 in KV cache, dequantized to bf16), RoPE (bf16 in KV cache)]; V is the NoPE part
+static constexpr int D_Q = KVFormat::D_QK;
+static constexpr int D_NOPE = KVFormat::D_FP8;
+static constexpr int D_ROPE = KVFormat::D_ROPE;
 static constexpr int D_V = 512;
+static_assert(D_NOPE + D_ROPE == D_Q && D_NOPE == D_V);
 static constexpr float MAX_INIT_VAL = -1e30;    // We use this number as the initial value for mi (max logits) to avoid -inf - (-inf) = nan
 
 static constexpr int H_Q = 128;    // For 2 CTAs
 static constexpr int B_TOPK = 64; // For 2 CTAs
 static constexpr int NUM_THREADS = 128*4;
-static constexpr int NUM_WORKER_THREADS = (128 + 128 + 1 + 32 + 1 + 32 + 128)*2 - 1;
+static constexpr int NUM_WORKER_THREADS = (128 + 128 + 1 + 32 + 32 + 1 + 128)*2 - 1;
 
-// 3 (half-)KV buffers with two raw KV buffers
-static constexpr int NUM_K_BUFS = 3;
+// 2 (half-)KV buffers with two raw KV buffers
+static constexpr int NUM_K_BUFS = 2;
 static constexpr int NUM_RAW_K_BUFS = 2;
 static constexpr int NUM_INDEX_BUFS = 4;
 
@@ -56,27 +58,37 @@ static constexpr int SCALE_STAGE_ROW_BYTES = KVPart<0>::NUM_SCALES;
 // The scale stage follows the entire TMA tile, including its zero-filled padding.
 static constexpr int SCALE_STAGE_OFFSET = B_TOPK * RAW_TOKEN_SMEM_STRIDE;
 static constexpr int RAW_BUFFER_BYTES = SCALE_STAGE_OFFSET + B_TOPK * SCALE_STAGE_ROW_BYTES;
-using Dequantizer = KVBlockDequantizer<KVFormat, D_K/2, B_TOPK, RAW_TOKEN_SMEM_STRIDE, RAW_TOKEN_SMEM_STRIDE>;
+using Dequantizer = KVBlockDequantizer<KVFormat, D_NOPE/2, B_TOPK, RAW_TOKEN_SMEM_STRIDE, RAW_TOKEN_SMEM_STRIDE>;
 
 static constexpr int B_EPI = 64;                // Epilogue block size for non-splitkv decoding
 static constexpr int B_EPI_SPLITKV = 32;        // Epilogue block size for splitkv decoding
 static constexpr int NUM_EPI_SPLITKV_BUFS = 4;  // The number of epilogue buffers for splitkv decoding
-static_assert((H_Q/2)*D_Q*sizeof(bf16) >= NUM_EPI_SPLITKV_BUFS*(H_Q/2)*(B_EPI_SPLITKV*2)*sizeof(float));
+static_assert((H_Q/2)*D_NOPE*sizeof(bf16) >= NUM_EPI_SPLITKV_BUFS*(H_Q/2)*(B_EPI_SPLITKV*2)*sizeof(float));
+
+// Dual GEMM splits the QK^T reduction dimension between the two CTAs. CTA i holds NoPE[256*i : 256*(i+1)] and
+// RoPE[32*i : 32*(i+1)] of every token in the block, and TMEM rows 64*i ~ 64*(i+1) of Q hold the same dims
+// (for this CTA's 64 heads). The RoPE part is a separate K32 GEMM since it is stored in SW64 instead of SW128.
 
 // Tensor memory columns
 struct tmem_cols {
     //   0 ~ 256: Output accumulator
-    // 256 ~ 384: Q
-    // 384 ~ 448: P
+    // 256 ~ 384: Q (NoPE)
+    // 384 ~ 400: Q (RoPE)
+    // 400 ~ 464: P
     static constexpr int O = 0;
     static constexpr int Q = 256;
-    static constexpr int P = 384;
+    static constexpr int Q_ROPE = Q + D_NOPE/2/2;
+    static constexpr int P = Q_ROPE + D_ROPE/2/2;
 };
 
 struct SharedMemoryPlan {
-    array_aligned<bf16, B_TOPK*(D_K/2)> K[NUM_K_BUFS];
+    struct {
+        array_aligned<bf16, B_TOPK*(D_NOPE/2)> nope;    // Dequantized by the dequant warpgroup, SW128
+        array_aligned<bf16, B_TOPK*(D_ROPE/2)> rope;    // Copied from the KV cache by TMA, SW64
+    } K[NUM_K_BUFS];
     array_aligned<bf16, (H_Q/2)*B_TOPK> S;
-    array_aligned<bf16, (H_Q/2)*D_Q> Q; // Will be output for epilogue
+    array_aligned<bf16, (H_Q/2)*D_NOPE> Q; // Will be output for epilogue
+    array_aligned<bf16, (H_Q/2)*D_ROPE> Q_rope;
     array_aligned<uint8_t, RAW_BUFFER_BYTES, 128> K_raw[NUM_RAW_K_BUFS];
     float P_exchange[4][(H_Q/2/2)*(B_TOPK/2)];
     float rowwise_max_buf[128], rowwise_li_buf[128];
