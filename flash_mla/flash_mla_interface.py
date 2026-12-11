@@ -225,6 +225,59 @@ def flash_mla_sparse_fwd(
     return results
 
 
+def flash_mla_static_mx_fwd(
+    q: torch.Tensor,
+    kv_cache: torch.Tensor,
+    kv_scale_u8: torch.Tensor,
+    block_table: torch.Tensor,
+    q_kv_len: torch.Tensor,
+    sm_scale: float,
+    *,
+    sched: torch.Tensor,
+    n_split: int,
+    q_rope: Optional[torch.Tensor] = None,
+    out: Optional[torch.Tensor] = None,
+    partial_buf: Optional[torch.Tensor] = None,
+    lse_buf: Optional[torch.Tensor] = None,
+) -> Tuple[torch.Tensor, torch.Tensor]:
+    """
+    Dense MLA decoding (and multi-token verification) on the Kimi K3 static-MX paged KV cache, SM100 only.
+    The arguments are those of sglang's `fastermla_static_mx_fwd`.
+
+    Args:
+        q: [T, H, 576] bfloat16, or [T, H, 512] (NoPE) with `q_rope`. H must be a multiple of 32.
+        kv_cache: [num_kv_slots, 640] or [num_kv_slots, 1, 640] uint8, pages of 64 slots. A row is 512 e4m3 NoPE
+            dims (scaled by `kv_scale_u8`), then 64 bfloat16 RoPE dims.
+        kv_scale_u8: [16] uint8, the layer's static ue8m0 scales of the NoPE dims, one per 32 dims.
+        block_table: [num_reqs, max_pages] int32, physical page ids.
+        q_kv_len: [T] int32, the number of keys of each token's request that the token attends to (the causal mask);
+            0: no keys, zero output.
+        sm_scale: float
+        sched: [4 + 8 * num_tiles] int32 tile schedule. A tile is 128 query rows of one request, row = token * H + head
+            counted from the request's first token. Header [num_live_tiles, 0, 0, 0], then a record [tile, kv_len,
+            request, first token, first row, end row, 0, 0] per tile, the live tiles (kv_len > 0) first; kv_len is the
+            largest q_kv_len of the tile's rows.
+        n_split: KV splits per tile (1: no split-KV, at most 160). Split i takes ceil(blocks / n_split) of its tile's
+            128-key blocks; the splits are combined by a separate kernel.
+        q_rope: optional [T, H, 64] bfloat16, the RoPE part of q.
+        out: optional [T, H, 512] bfloat16 contiguous output buffer.
+        partial_buf: optional [>= T * n_split, H, 512] float32 contiguous buffer for the split-KV partials.
+        lse_buf: optional [>= T * n_split, H] float32 contiguous buffer for the split-KV partial LSEs.
+
+    Returns:
+        (out, lse)
+        - out: [T, H, 512], bfloat16
+        - lse: [T, H], float32, natural log, +inf for rows without keys
+    """
+    if out is None:
+        out = torch.empty((q.shape[0], q.shape[1], 512), dtype=torch.bfloat16, device=q.device)
+    lse = _backend.dense_decode_fwd(
+        q, kv_cache, kv_scale_u8, block_table, q_kv_len, sched, n_split, sm_scale,
+        q_rope, out, partial_buf, lse_buf
+    )
+    return out, lse
+
+
 def _require_dense_backend(op: str, symbol: str) -> None:
     """
     The dense bindings are registered on the CUDA backend only, so on Ascend they are missing from
