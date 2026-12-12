@@ -14,6 +14,7 @@ API_SOURCES = [
     "csrc/api/api.cpp",
     "csrc/api/sparse_prefill.cpp",
     "csrc/api/sparse_decode.cpp",
+    "csrc/api/dense_decode.cpp",
     "csrc/api/dense_fwd.cpp",
     "csrc/api/dense_bwd.cpp",
     "csrc/api/fused_norm_rope_attn_rope_cast_fwd.cpp",
@@ -45,6 +46,7 @@ CUDA_KERNEL_SOURCES = [
     # Small kernels for decoding: tile scheduler metadata generation and the split-KV combine
     "csrc/cuda_kernels/smxx/decode/get_decoding_sched_meta/get_decoding_sched_meta.cu",
     "csrc/cuda_kernels/smxx/decode/combine/combine.cu",
+    "csrc/cuda_kernels/smxx/decode/combine/dense_combine.cu",
 
     # sm100 sparse prefill (head64), and the head128 prefill/decoding kernel
     "csrc/cuda_kernels/sm100/prefill/sparse/fwd/head64/instantiations/phase1_h64_k512.cu",
@@ -63,6 +65,10 @@ CUDA_KERNEL_SOURCES = [
     # sm100 sparse decode (head 128, d_qk 576, with and without split-KV, on the K3.1 MX cache)
     "csrc/cuda_kernels/sm100/decode/sparse/head96_k31/instantiations/k31_h128.cu",
     "csrc/cuda_kernels/sm100/decode/sparse/head96_k31/instantiations/k31_h128_no_split.cu",
+
+    # sm100 dense decode (d_qk 576, with and without split-KV, on the K3 static-MX cache)
+    "csrc/cuda_kernels/sm100/decode/dense/k3_head96/instantiations/k3_h96.cu",
+    "csrc/cuda_kernels/sm100/decode/dense/k3_head96/instantiations/k3_h96_no_split.cu",
 
     # Fused Norm + RoPE + Core Attn + RoPE + Cast: 6 instantiations per head count
     # (V4.1 fp8 prefill, V4.1 fp8 decode and V4.1 fp4 decode, each with and without q norm)

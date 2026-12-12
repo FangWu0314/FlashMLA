@@ -43,7 +43,8 @@ using stream_t = aclrtStream;
 enum class ModelType {
     V41,    // DeepSeek V4.1 (d_qk=512, RoPE fp8, tile_size=32)
     V41_FP4,    // DeepSeek V4.1 (d_qk=512, fp4 e2m1, tile_size=16, e4m3 scales)
-    K31     // Kimi K3.1 MX (d_qk=576, NoPE fp8 with ue8m0 scales, tile_size=32, RoPE bf16)
+    K31,    // Kimi K3.1 MX (d_qk=576, NoPE fp8 with ue8m0 scales, tile_size=32, RoPE bf16)
+    K3      // Kimi K3 static MX (d_qk=576, NoPE fp8 with static per-layer ue8m0 scales, tile_size=32, RoPE bf16)
 };
 
 enum class SparseAttnFwdMode {
@@ -171,6 +172,45 @@ struct SparseAttnDecodeParams {
     DecodingSchedMeta* __restrict__ tile_scheduler_metadata_ptr; // [num_sm_parts], tile scheduling metadata
     int* __restrict__ num_splits_ptr; // [batch_size+1], cumulative split counts per request
     int num_sm_parts;               // Number of SM partitions for split-KV scheduling
+};
+
+// Parameters for the dense attention decoding kernel on the Kimi K3 static-MX KV cache. Query rows are (token, head)
+// pairs, grouped into tiles of 128 rows of one request by the caller's tile schedule `sched`; each row attends to the
+// first q_kv_len[token] keys of its request.
+struct DenseAttnDecodeParams {
+    int num_tokens;             // T
+    int h_q;                    // A multiple of 32
+    int num_tiles;              // Tiles in `sched`
+    int n_split;                // KV splits per tile, 1 = no split-KV
+    float sm_scale;             // Attention score scaling factor, typically d_qk ** -0.5
+    float sm_scale_div_log2;    // sm_scale * log2(e)
+    int num_kv_slots;           // Token slots of the KV pool
+    int n_launch;               // Persistent clusters
+    int num_sm;                 // SMs of the device
+
+    // Input tensors
+    bf16* __restrict__ q_nope;          // [T, h_q, 512]
+    bf16* __restrict__ q_rope;          // [T, h_q, 64]
+    uint8_t* __restrict__ kv;           // [num_kv_slots, 640]: 512 e4m3 NoPE + 64 bf16 RoPE, pages of 64 slots
+    uint8_t* __restrict__ kv_scale;     // [16], the ue8m0 scales of the NoPE channels (32 per scale)
+    int* __restrict__ block_table;      // [num_reqs, max_pages], physical pages
+    int* __restrict__ q_kv_len;         // [T], keys of each token's rows (0: no keys, zero output)
+    int* __restrict__ sched;            // [4 + 8*num_tiles], see SCHED_HEADER_INTS in decode/dense/k3_head96/config.h
+
+    // Strides (in number of elements, not bytes)
+    int stride_q_nope_t, stride_q_nope_h;
+    int stride_q_rope_t, stride_q_rope_h;
+    int stride_kv_slot;         // In bytes (the KV pool is uint8)
+    int stride_block_table;
+
+    // Output tensors
+    bf16* __restrict__ out;             // [T, h_q, 512], contiguous
+    float* __restrict__ lse;            // [T, h_q], contiguous, natural log, +inf for rows without keys
+    // Split-KV partials: unit t*n_split + split of token t
+    float* __restrict__ o_accum;        // [T*n_split, h_q, 512], contiguous
+    float* __restrict__ lse_accum;      // [T*n_split, h_q], contiguous
+
+    stream_t stream;
 };
 
 // Parameters for the fused Q-b-norm + Q RoPE + Core Attention Forward (prefill/decoding) + O RoPE + O Cast kernel

@@ -37,6 +37,25 @@ struct KVCacheFormat<ModelType::K31> {
     static constexpr int BYTES_PER_TOKEN = ROPE_OFFSET + D_ROPE * 2;                  // 656
 };
 
+// Each K3 static-MX token stores [512 B e4m3 NoPE, 128 B bf16 RoPE]. The NoPE scales are not in the token: they
+// are static per layer (16 ue8m0 bytes, one per 32 channels) and passed to the kernel separately.
+template<>
+struct KVCacheFormat<ModelType::K3> {
+    static constexpr ModelType MODEL_TYPE = ModelType::K3;
+    static constexpr bool IS_FP4 = false;
+    static constexpr int D_QK = 576;
+    static constexpr int D_ROPE = 64;
+    static constexpr int D_NOPE = D_QK - D_ROPE;
+    static constexpr int D_FP4 = 0;
+    static constexpr int D_FP8 = D_NOPE;
+    static constexpr int QUANT_TILE_SIZE = 32;
+    static constexpr int NUM_SCALES_EACH_TOKEN = 0;
+    static constexpr int NUM_STATIC_SCALES = D_FP8 / QUANT_TILE_SIZE;                 // 16
+    static constexpr int QUANT_BYTES = D_FP8;
+    static constexpr int ROPE_OFFSET = QUANT_BYTES;                                   // 512
+    static constexpr int BYTES_PER_TOKEN = ROPE_OFFSET + D_ROPE * 2;                  // 640
+};
+
 // A CTA's contiguous share of a token's quantized part. In a pair, CTA0 loads its scales separately;
 // CTA1's TMA view includes the trailing scales. Shared-memory padding is kernel-specific.
 template<typename F, int NUM_CTAS, int CTA>
@@ -58,6 +77,7 @@ constexpr int kv_cache_bytes_per_token(ModelType mt) {
         case ModelType::V41: return KVCacheFormat<ModelType::V41>::BYTES_PER_TOKEN;
         case ModelType::V41_FP4: return KVCacheFormat<ModelType::V41_FP4>::BYTES_PER_TOKEN;
         case ModelType::K31: return KVCacheFormat<ModelType::K31>::BYTES_PER_TOKEN;
+        case ModelType::K3: return KVCacheFormat<ModelType::K3>::BYTES_PER_TOKEN;
     }
     return 0;
 }
