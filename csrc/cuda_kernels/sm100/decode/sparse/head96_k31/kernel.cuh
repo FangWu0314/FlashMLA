@@ -1,10 +1,14 @@
 /*
-Sparse Attention Decoding — SM100, h_q=128
+Sparse Attention Decoding — SM100, 64 < h_q <= 128 (K3.1: h_q = 96)
 
-Decoding kernel for 128 query heads and d_qk = 576 (512 NoPE + 64 RoPE), derived from the decode path of
+Decoding kernel for d_qk = 576 (512 NoPE + 64 RoPE), derived from the decode path of
 sm100/prefill/sparse/fwd_for_small_topk/head128 (2-CTA cluster, dual GEMM). Each token row holds the fp8 NoPE
 part with its ue8m0 scales, then the bf16 RoPE part. Each CTA dequantizes its half of the NoPE part, and TMA
 copies its half of the RoPE part as is into separate RoPE buffers.
+
+The kernel always computes 128 heads, 64 per CTA. With h_q < 128 the second CTA's 64-head box reaches past h_q:
+the TMA loads of Q zero-fill heads [h_q, 128) in shared memory and the TMA stores of O and O_accum skip them, so Q
+and O stay unpadded in global memory. Those heads still run through the MMAs and the softmax; their LSE is not stored.
 
 Template parameters:
   FWD_MODE — Forward mode (Decode / DecodeWithSplitKV)
@@ -766,7 +770,8 @@ KernelTemplate<FWD_MODE, MODEL_TYPE>::sparse_attn_fwd_kernel_devfunc(const Spars
             if (idx_in_warpgroup < H_Q/2) {
                 // Calculate output_scale and save
                 int head_idx = cta_idx*(H_Q/2) + idx_in_warpgroup;
-                float attn_sink = params.attn_sink == nullptr ? -CUDART_INF_F : __ldg(params.attn_sink + head_idx);
+                bool is_real_head = head_idx < params.h_q;  // Heads [h_q, H_Q) are the zero-filled padding of Q
+                float attn_sink = params.attn_sink == nullptr || !is_real_head ? -CUDART_INF_F : __ldg(params.attn_sink + head_idx);
                 float output_scale;
                 if (FWD_MODE != FwdMode::DecodeWithSplitKV || args.is_no_split) {
                     output_scale = __fdividef(1.0f, li + exp2f(fmaf(attn_sink, CUDART_L2E_F, -mi)));
@@ -778,11 +783,13 @@ KernelTemplate<FWD_MODE, MODEL_TYPE>::sparse_attn_fwd_kernel_devfunc(const Spars
 
                 float cur_lse = fmaf(mi, CUDART_LN2_F, logf(li));
                 cur_lse = cur_lse == -CUDART_INF_F ? +CUDART_INF_F : cur_lse;
-                if (FWD_MODE != FwdMode::DecodeWithSplitKV || args.is_no_split) {
-                    params.lse[args.batch_idx*params.stride_lse_b + args.s_q_idx*params.stride_lse_s_q + head_idx] = cur_lse;
-                } else {
-                    float cur_lse_2base = log2f(li) + mi;
-                    params.lse_accum[args.n_split_idx*params.stride_lse_accum_split + args.s_q_idx*params.stride_lse_accum_s_q + head_idx] = cur_lse_2base;
+                if (is_real_head) {
+                    if (FWD_MODE != FwdMode::DecodeWithSplitKV || args.is_no_split) {
+                        params.lse[args.batch_idx*params.stride_lse_b + args.s_q_idx*params.stride_lse_s_q + head_idx] = cur_lse;
+                    } else {
+                        float cur_lse_2base = log2f(li) + mi;
+                        params.lse_accum[args.n_split_idx*params.stride_lse_accum_split + args.s_q_idx*params.stride_lse_accum_s_q + head_idx] = cur_lse_2base;
+                    }
                 }
             }
         });
@@ -808,7 +815,8 @@ template<FwdMode FWD_MODE, ModelType MODEL_TYPE>
 void KernelTemplate<FWD_MODE, MODEL_TYPE>::run(const SparseAttnDecodeParams& params) {
     KU_ASSERT(params.h_kv == 1);
     KU_ASSERT(params.topk % B_TOPK == 0);   // To save some boundry checkings
-    KU_ASSERT(params.h_q == H_Q);  // To save some calculation
+    // The first CTA's heads must all be real; the second CTA's box is clipped to h_q by the tensor maps below
+    KU_ASSERT(params.h_q > H_Q/2 && params.h_q <= H_Q);
     KU_ASSERT(params.d_qk == D_Q);
     KU_ASSERT(params.model_type == MODEL_TYPE && params.extra_topk == 0);
 
@@ -820,8 +828,12 @@ void KernelTemplate<FWD_MODE, MODEL_TYPE>::run(const SparseAttnDecodeParams& par
         num_q_rows = (unsigned long)params.b * (params.stride_q_b / params.stride_q_s_q);
         stride_q_row = params.stride_q_s_q;
     }
+    // The Q, O and O_accum maps span the h_q real heads only. A 64-head box at head 64 then reaches past h_q when
+    // h_q < 128: TMA loads zero-fill the out-of-bound heads (still counting them in the transaction bytes) and TMA
+    // stores skip them.
+    const unsigned long h_q = params.h_q;
     CUtensorMap tensor_map_q = ku::make_tensor_map(
-        {64ul, H_Q, 2ul, (D_NOPE/64ul)/2ul, num_q_rows},
+        {64ul, h_q, 2ul, (D_NOPE/64ul)/2ul, num_q_rows},
         ku::make_stride_helper<int>({params.stride_q_h_q, D_NOPE/2, 64, stride_q_row}, sizeof(bf16)),
         {64, H_Q/2, 2, (D_NOPE/64)/2, 1},
         params.q,
@@ -830,7 +842,7 @@ void KernelTemplate<FWD_MODE, MODEL_TYPE>::run(const SparseAttnDecodeParams& par
         CU_TENSOR_MAP_L2_PROMOTION_L2_256B
     );  // We use this layout to group Q[0:64] and Q[256:256+64] together, for UTCCP for dual gemm
     CUtensorMap tensor_map_q_rope = ku::make_tensor_map(
-        {D_ROPE/2ul, H_Q, 2ul, num_q_rows},
+        {D_ROPE/2ul, h_q, 2ul, num_q_rows},
         ku::make_stride_helper<int>({params.stride_q_h_q, D_ROPE/2, stride_q_row}, sizeof(bf16)),
         {D_ROPE/2, H_Q/2, 2, 1},
         params.q + D_NOPE,
@@ -856,7 +868,7 @@ void KernelTemplate<FWD_MODE, MODEL_TYPE>::run(const SparseAttnDecodeParams& par
     );
 
     CUtensorMap tensor_map_o = ku::make_tensor_map(
-        {64, H_Q, D_V/64, (unsigned long)params.s_q, (unsigned long)params.b},
+        {64, h_q, D_V/64, (unsigned long)params.s_q, (unsigned long)params.b},
         ku::make_stride_helper<int>({params.stride_o_h_q, 64, params.stride_o_s_q, params.stride_o_b}, sizeof(bf16)),
         {64, H_Q/2, D_V/64, 1, 1},
         params.out,
@@ -868,7 +880,7 @@ void KernelTemplate<FWD_MODE, MODEL_TYPE>::run(const SparseAttnDecodeParams& par
     CUtensorMap tensor_map_o_accum = {};
     if constexpr (FWD_MODE == FwdMode::DecodeWithSplitKV) {
         tensor_map_o_accum = ku::make_tensor_map(
-            {32, H_Q, D_V/32, (unsigned long)params.s_q, (unsigned long)params.num_sm_parts + params.b},
+            {32, h_q, D_V/32, (unsigned long)params.s_q, (unsigned long)params.num_sm_parts + params.b},
             ku::make_stride_helper<int>({params.stride_o_accum_h_q, 32, params.stride_o_accum_s_q, params.stride_o_accum_split}, sizeof(float)),
             {32, H_Q/2, B_EPI_SPLITKV/32, 1, 1},
             params.o_accum,
