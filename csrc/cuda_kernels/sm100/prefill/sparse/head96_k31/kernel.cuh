@@ -5,7 +5,9 @@ Prefill kernel on bf16 KV rows [s_kv, 1, 576], combining the prefill path of
 sm100/prefill/sparse/fwd_for_small_topk/head128 (2-CTA cluster, dual GEMM, KV gathered straight into the K
 buffers with tma_gather4, no dequantization) with the 576-dim handling of sm100/decode/sparse/head96_k31: each
 CTA gathers its half of the NoPE part (256 dims) into the K buffers and its half of the RoPE part (32 dims) into
-separate RoPE buffers, and QK^T is a NoPE GEMM plus a K32 RoPE GEMM.
+separate RoPE buffers, and QK^T is a NoPE GEMM plus a K32 RoPE GEMM. Q NoPE goes TMA -> SMEM -> UTCCP -> TMEM;
+Q RoPE goes from global memory through registers into TMEM (tcgen05.st), which keeps it out of shared memory and leaves
+room for 4 K buffers.
 
 The kernel always computes 128 heads, 64 per CTA. With h_q < 128 the second CTA's 64-head box reaches past h_q:
 the TMA loads of Q zero-fill heads [h_q, 128) in shared memory and the TMA stores of O skip them, so Q and O stay
@@ -67,7 +69,6 @@ KernelTemplate::sparse_attn_fwd_kernel_devfunc(const SparseAttnFwdParams &params
 
     if (warp_idx == 0 && elect_one_sync()) {
         cute::prefetch_tma_descriptor(&tma_params.tensor_map_q);
-        cute::prefetch_tma_descriptor(&tma_params.tensor_map_q_rope);
         cute::prefetch_tma_descriptor(&tma_params.tensor_map_o);
         cute::prefetch_tma_descriptor(&tma_params.tensor_map_kv_nope);
         cute::prefetch_tma_descriptor(&tma_params.tensor_map_kv_rope);
@@ -75,6 +76,7 @@ KernelTemplate::sparse_attn_fwd_kernel_devfunc(const SparseAttnFwdParams &params
         smem.bar_sQ_full.init(1);
         smem.bar_tQ_empty.init(1);
         smem.bar_tQ_full.init(1);
+        smem.bar_tQ_rope_full.init(2*4);   // One elected thread of each warp of warpgroup 0, in both CTAs
         smem.bar_tOut_full.init(1);
         smem.bar_tOut_empty.init(256);
         smem.bar_P_empty.init(256);
@@ -212,6 +214,23 @@ KernelTemplate::sparse_attn_fwd_kernel_devfunc(const SparseAttnFwdParams &params
         last_args.s_q_idx = -1;
 
         run_outer_loop([&](const OuterloopArgs &args) {
+            // Load Q RoPE into registers early. Thread l of the warpgroup owns TMEM lane l of the Q RoPE tile, in the
+            // layout a UTCCP of the [half][head][32] tile would produce: RoPE half l/64 of this CTA's head l%64. Heads
+            // >= h_q read as zeros.
+            uint4 q_rope_regs[D_ROPE/2*sizeof(bf16)/sizeof(uint4)];
+            int rope_head_idx = cta_idx*(H_Q/2) + idx_in_warpgroup%64;
+            CUTE_UNROLL
+            for (int i = 0; i < 4; ++i) {
+                q_rope_regs[i] = make_uint4(0, 0, 0, 0);
+            }
+            if (rope_head_idx < params.h_q) {
+                const uint4* src = (const uint4*)(params.q + (int64_t)args.s_q_idx*params.stride_q_s_q + (int64_t)rope_head_idx*params.stride_q_h_q + D_NOPE + (idx_in_warpgroup/64)*(D_ROPE/2));
+                CUTE_UNROLL
+                for (int i = 0; i < 4; ++i) {
+                    q_rope_regs[i] = __ldg(src + i);
+                }
+            }
+
             // Copy Q for this round
             if (warp_idx == 0 && elect_one_sync()) {
                 // Wait for sQ to become empty, and issue G -> S copy for Q
@@ -223,17 +242,10 @@ KernelTemplate::sparse_attn_fwd_kernel_devfunc(const SparseAttnFwdParams &params
                     smem.Q.data(),
                     0, cta_idx*(H_Q/2), 0, 0, args.s_q_idx
                 );
-                SM100_TMA_2SM_LOAD_4D_NOSPLIT::copy(
-                    &tma_params.tensor_map_q_rope,
-                    (uint64_t*)&smem.bar_sQ_full,
-                    (uint64_t)TMA::CacheHintSm90::EVICT_FIRST,
-                    smem.Q_rope.data(),
-                    0, cta_idx*(H_Q/2), 0, args.s_q_idx
-                );
 
                 // Wait for sQ to be ready, and issue S -> T copy for Q
                 if (cta_idx == 0) {
-                    smem.bar_sQ_full.arrive_and_expect_tx(H_Q*D_Q*sizeof(bf16));
+                    smem.bar_sQ_full.arrive_and_expect_tx(H_Q*D_NOPE*sizeof(bf16));   // Q NoPE of both CTAs
                     smem.bar_sQ_full.wait(args.outer_loop_phase);
 
                     smem.bar_tQ_empty.wait(args.outer_loop_phase^1);
@@ -260,24 +272,20 @@ KernelTemplate::sparse_attn_fwd_kernel_devfunc(const SparseAttnFwdParams &params
                             );
                         }
                     }
-                    // Q RoPE is a single tile, 128 rows * 32 cols in UTCCP's view, or 64 rows * 64 cols in our view
-                    UMMA::SmemDescriptor sQ_rope_desc = UMMA::make_umma_desc<UMMA::Major::K>(
-                        make_tensor(
-                            make_smem_ptr(smem.Q_rope.data()),
-                            ku::make_umma_canonical_k_major_layout<(H_Q/2)*2, D_ROPE/2, 64>()
-                        )
-                    );
-                    CUTE_UNROLL
-                    for (int subtile_idx = 0; subtile_idx < D_ROPE/2/16; ++subtile_idx) {
-                        UMMA::SmemDescriptor cur_sQ_rope_desc = sQ_rope_desc;
-                        asm volatile ("add.u32 %0, %0, %1;" : "+r"(cur_sQ_rope_desc.lo) : "r"((subtile_idx*32) >> 4));
-                        SM100_UTCCP_128dp256bit_2cta::copy(
-                            cur_sQ_rope_desc,
-                            tmem_cols::Q_ROPE + subtile_idx*8
-                        );
-                    }
                     ku::umma_arrive_multicast_2x1SM_noelect(smem.bar_tQ_full, 1|2);
                 }
+            }
+
+            // Once the previous token's last QK^T has read Q RoPE, overwrite it and tell CTA0's UMMA thread
+            __syncwarp();
+            smem.bar_tQ_empty.wait(args.outer_loop_phase^1);
+            ku::tcgen05_after_thread_sync();
+            ku::tmem_st_32dp32bNx<16>(tmem_cols::Q_ROPE, q_rope_regs);
+            cutlass::arch::fence_view_async_tmem_store();
+            ku::tcgen05_before_thread_sync();
+            __syncwarp();
+            if (elect_one_sync()) {
+                smem.bar_tQ_rope_full.arrive(0u);
             }
 
             if (last_args.s_q_idx != -1) {
@@ -382,6 +390,7 @@ KernelTemplate::sparse_attn_fwd_kernel_devfunc(const SparseAttnFwdParams &params
 
             run_outer_loop([&](const OuterloopArgs &args) {
                 smem.bar_tQ_full.wait(args.outer_loop_phase);
+                smem.bar_tQ_rope_full.wait(args.outer_loop_phase);
 
                 // Issue P = Q K^T
                 auto issue_P = [&](int k, int rs_offset) {
@@ -436,7 +445,7 @@ KernelTemplate::sparse_attn_fwd_kernel_devfunc(const SparseAttnFwdParams &params
                         issue_P(k, 0);
                     }
                     if (k == args.end_block_idx-1) {
-                        ku::umma_arrive_2x1SM_noelect(smem.bar_tQ_empty);
+                        ku::umma_arrive_multicast_2x1SM_noelect(smem.bar_tQ_empty, 1|2);    // Both CTAs store their Q RoPE
                     }
 
                     if (k > args.start_block_idx) {
@@ -633,7 +642,7 @@ void KernelTemplate::run(const SparseAttnFwdParams& params) {
         return;
     }
 
-    // The Q and O maps span the h_q real heads only. A 64-head box at head 64 then reaches past h_q when h_q < 128:
+    // The Q NoPE and O maps span the h_q real heads only. A 64-head box at head 64 then reaches past h_q when h_q < 128:
     // TMA loads zero-fill the out-of-bound heads (still counting them in the transaction bytes) and TMA stores skip
     // them.
     const unsigned long h_q = params.h_q, s_q = params.s_q;
@@ -646,16 +655,6 @@ void KernelTemplate::run(const SparseAttnFwdParams& params) {
         CU_TENSOR_MAP_SWIZZLE_128B,
         CU_TENSOR_MAP_L2_PROMOTION_L2_256B
     );  // We use this layout to group Q[0:64] and Q[256:256+64] together, for UTCCP for dual gemm
-    CUtensorMap tensor_map_q_rope = ku::make_tensor_map(
-        {D_ROPE/2ul, h_q, 2ul, s_q},
-        ku::make_stride_helper<int>({params.stride_q_h_q, D_ROPE/2, params.stride_q_s_q}, sizeof(bf16)),
-        {D_ROPE/2, H_Q/2, 2, 1},
-        params.q + D_NOPE,
-        CU_TENSOR_MAP_DATA_TYPE_BFLOAT16,
-        CU_TENSOR_MAP_SWIZZLE_64B,
-        CU_TENSOR_MAP_L2_PROMOTION_L2_256B
-    );  // Likewise, group RoPE[0:32] and RoPE[32:64] together
-
     // Gathered 4 rows at a time; out-of-range row indices (-1, or >= s_kv) read as zeros
     CUtensorMap tensor_map_kv_nope = ku::make_tensor_map(
         {(uint64_t)D_NOPE, (uint64_t)params.s_kv},
@@ -689,7 +688,6 @@ void KernelTemplate::run(const SparseAttnFwdParams& params) {
 
     TmaParams tma_params = {
         tensor_map_q,
-        tensor_map_q_rope,
         tensor_map_o,
         tensor_map_kv_nope,
         tensor_map_kv_rope

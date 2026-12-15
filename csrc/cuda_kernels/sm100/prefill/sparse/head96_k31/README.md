@@ -2,4 +2,4 @@ This directory holds the sparse prefill kernel for Kimi K3.1 on a bf16 KV: d_qk 
 
 It is the prefill path of `sm100/prefill/sparse/fwd_for_small_topk/head128` (2-CTA cluster, dual GEMM, KV gathered with `tma_gather4` straight into the K buffers) with the 576-dim handling of `sm100/decode/sparse/head96_k31`: the RoPE part has its own buffers and its own K32 GEMM. K3.1 has 96 query heads and the kernel computes 128 (64 per CTA of the pair); the caller passes the 96-head Q as is, the TMA loads of Q zero-fill heads 96~127 and the TMA stores of O skip them. h_q = 128 is also accepted.
 
-It keeps 3 NoPE K buffers where the bf16 head128 prefill keeps 4: Q_rope and the RoPE buffers leave no room for a 4th within 232448 bytes of shared memory.
+It keeps 4 NoPE K buffers, as the bf16 head128 prefill does. To make room for the 4th within 232448 bytes of shared memory, Q RoPE skips shared memory: warpgroup 0 loads it from global memory into registers and stores it into TMEM with `tcgen05.st`, while Q NoPE still goes TMA -> SMEM -> UTCCP. With 3 K buffers the kernel was 1.10-1.12x slower on random top-k indices; the register path itself costs under 1%.

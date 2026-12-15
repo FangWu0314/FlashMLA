@@ -16,7 +16,6 @@ struct KernelTemplate {
 
 struct TmaParams {
     CUtensorMap tensor_map_q;       // NoPE part of Q
-    CUtensorMap tensor_map_q_rope;  // RoPE part of Q
     CUtensorMap tensor_map_o;
     CUtensorMap tensor_map_kv_nope; // NoPE part of the bf16 KV rows: CTA i gathers columns [256*i, 256*(i+1))
     CUtensorMap tensor_map_kv_rope; // RoPE part of the bf16 KV rows: CTA i gathers columns [32*i, 32*(i+1))
@@ -36,8 +35,9 @@ static constexpr int NUM_THREADS = 128*4;
 // the CLC thread and the softmax warpgroup; plus CTA0's UMMA thread
 static constexpr int NUM_WORKER_THREADS = (128 + 4 + B_TOPK/8 + 1 + 128)*2 + 1;
 
-// The bf16 head128 prefill keeps 4 K buffers; with Q_rope and the RoPE buffers a 4th one exceeds 232448 bytes
-static constexpr int NUM_K_BUFS = 3;
+// 4 K buffers, as in the bf16 head128 prefill. They fit because Q RoPE skips shared memory: it goes global -> registers
+// -> TMEM (tcgen05.st), while Q NoPE goes TMA -> SMEM -> UTCCP. With Q RoPE staged in SMEM only 3 would fit.
+static constexpr int NUM_K_BUFS = 4;
 // The RoPE part has its own buffers: QK^T is its only reader, so it is refilled without waiting for SV
 static constexpr int NUM_ROPE_BUFS = 2;
 static constexpr int NUM_INDEX_BUFS = 4;
@@ -65,13 +65,13 @@ struct SharedMemoryPlan {
     array_aligned<bf16, B_TOPK*(D_ROPE/2)> K_rope[NUM_ROPE_BUFS];       // RoPE, gathered by TMA, SW64
     array_aligned<bf16, (H_Q/2)*B_TOPK> S;
     array_aligned<bf16, (H_Q/2)*D_NOPE> Q; // Will be output for epilogue
-    array_aligned<bf16, (H_Q/2)*D_ROPE> Q_rope;
     float P_exchange[4][(H_Q/2/2)*(B_TOPK/2)];
     float rowwise_max_buf[128], rowwise_li_buf[128];
 
     CUTE_ALIGNAS(16) char is_k_valid[NUM_INDEX_BUFS][B_TOPK/8];
 
     transac_bar_t bar_sQ_full, bar_tQ_empty, bar_tQ_full;
+    transac_bar_t bar_tQ_rope_full;    // Both CTAs' tcgen05.st of Q RoPE are done
     transac_bar_t bar_tOut_full, bar_tOut_empty;
     transac_bar_t bar_KV_full[NUM_K_BUFS], bar_KV_empty[NUM_K_BUFS];
     transac_bar_t bar_rope_full[NUM_ROPE_BUFS], bar_rope_empty[NUM_ROPE_BUFS];
