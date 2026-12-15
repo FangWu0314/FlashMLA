@@ -200,7 +200,8 @@ def flash_mla_sparse_fwd(
     Sparse attention prefill kernel
 
     Args:
-        q: [s_q, h_q, d_qk], bfloat16. `d_qk` must be 512 and `h_q` must be 64 or 128.
+        q: [s_q, h_q, d_qk], bfloat16. `d_qk` must be 512 and `h_q` must be 64 or 128, or `d_qk` must be 576
+                (Kimi K3.1: 512 NoPE + 64 RoPE) and `h_q` must be 96 or 128.
         kv: [s_kv, h_kv, d_qk], bfloat16
         indices: [s_q, h_kv, topk], int32. Invalid indices should be set to -1 or numbers >= s_kv
         sm_scale: float

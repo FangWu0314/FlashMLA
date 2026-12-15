@@ -65,6 +65,7 @@ CUDA_KERNEL_SOURCES = [
     # sm100 sparse decode (head 128, d_qk 576, with and without split-KV, on the K3.1 MX cache)
     "csrc/cuda_kernels/sm100/decode/sparse/head96_k31/instantiations/k31_h128.cu",
     "csrc/cuda_kernels/sm100/decode/sparse/head96_k31/instantiations/k31_h128_no_split.cu",
+    "csrc/cuda_kernels/sm100/prefill/sparse/head96_k31/instantiations/k31_bf16.cu",
 
     # sm100 dense decode (d_qk 576, with and without split-KV, on the K3 static-MX cache)
     "csrc/cuda_kernels/sm100/decode/dense/k3_head96/instantiations/k3_h96.cu",
