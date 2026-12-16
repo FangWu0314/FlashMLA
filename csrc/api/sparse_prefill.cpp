@@ -3,6 +3,7 @@
 
 enum class SparseFwdFeatures : int {
     HEAD_64,
+    HEAD_96,
     HEAD_128,
 
     ATTN_SINK,
@@ -18,6 +19,7 @@ class SparseFwdImplBase : public ImplBase<
 
 #include "cuda_kernels/sm100/prefill/sparse/fwd/head64/phase1.h"
 #include "cuda_kernels/sm100/prefill/sparse/fwd_for_small_topk/head128/phase1.h"
+#include "cuda_kernels/sm100/prefill/sparse/head96_k31/kernel.h"
 
 class SparseFwd_Sm100_Head64_Impl : public SparseFwdImplBase {
     DECLARE_SUPPORTED_FEATURES(
@@ -42,6 +44,21 @@ class SparseFwd_Sm100_Head128_Small_TopK_Impl : public SparseFwdImplBase {
 protected:
     void run_(const SparseAttnFwdParams &params, const std::vector<FeatureT> &required_features) override {
         sm100::prefill::sparse_fwd_for_small_topk::head128::run_sparse_fwd_for_small_topk_phase1_kernel<SparseAttnFwdMode::Prefill, ModelType::V41, ModelType::V41>(params);
+    }
+};
+
+// d_qk = 576 (512 NoPE + 64 RoPE) sparse prefill on a bf16 KV, for Kimi K3.1
+class SparseFwd_Sm100_Head96_K31_Impl : public SparseFwdImplBase {
+    DECLARE_SUPPORTED_FEATURES(
+        SparseFwdFeatures::HEAD_96,     // Computed as 128 heads; the Q loads zero-fill heads 96~127
+        SparseFwdFeatures::HEAD_128,
+        SparseFwdFeatures::ATTN_SINK,
+        SparseFwdFeatures::TOPK_LENGTH
+    )
+
+protected:
+    void run_(const SparseAttnFwdParams &params, const std::vector<FeatureT> &required_features) override {
+        sm100::prefill::sparse::head96_k31::run_k31_sparse_prefill_kernel(params);
     }
 };
 
@@ -109,7 +126,11 @@ static std::vector<Tensor> sparse_prefill_fwd(
     int topk = indices.size(2);
     bool have_topk_length = topk_length.has_value();
 
+#ifdef FLASH_MLA_IS_BUILD_ON_CUDA
+    STD_TORCH_CHECK(d_qk == 512 || d_qk == 576, "Invalid d_qk: ", d_qk);   // 576: Kimi K3.1 (512 NoPE + 64 RoPE)
+#else
     STD_TORCH_CHECK(d_qk == 512, "Invalid d_qk: ", d_qk);
+#endif
     STD_TORCH_CHECK(d_v == 512, "Invalid d_v", d_v);
     // The kernels walk the topk axis in B_TOPK-sized blocks and skip the bound check on `indices`
     STD_TORCH_CHECK(topk % 64 == 0, "topk must be a multiple of 64, got ", topk);
@@ -173,6 +194,8 @@ static std::vector<Tensor> sparse_prefill_fwd(
     std::vector<SparseFwdFeatures> required_features;
     if (h_q == 64) {
         required_features.push_back(SparseFwdFeatures::HEAD_64);
+    } else if (h_q == 96) {
+        required_features.push_back(SparseFwdFeatures::HEAD_96);
     } else if (h_q == 128) {
         required_features.push_back(SparseFwdFeatures::HEAD_128);
     } else {
@@ -186,7 +209,10 @@ static std::vector<Tensor> sparse_prefill_fwd(
     }
 
 #ifdef FLASH_MLA_IS_BUILD_ON_CUDA
-    if (h_q == 64) {
+    if (d_qk == 576) {
+        SparseFwd_Sm100_Head96_K31_Impl fwd_impl;
+        fwd_impl.run(params, required_features);
+    } else if (h_q == 64) {
         SparseFwd_Sm100_Head64_Impl fwd_impl;
         fwd_impl.run(params, required_features);
     } else {

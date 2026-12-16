@@ -14,6 +14,7 @@ static constexpr SparseAttnFwdMode get_decode_fwd_mode() {
 
 enum class SparseDecodeFeatures : int {
     HEAD_64,
+    HEAD_96,
     HEAD_128,
     HEAD_DIM_576,
 
@@ -126,6 +127,7 @@ protected:
 // An implementation for d_qk = 576 head128 sparse decoding (K3.1 MX KV cache)
 class SparseDecode_Sm100_Head128_K31_Impl : public SparseDecodeImplBase {
     DECLARE_SUPPORTED_FEATURES(
+        SparseDecodeFeatures::HEAD_96,     // Computed as 128 heads; the Q loads zero-fill heads 96~127
         SparseDecodeFeatures::HEAD_128,
         SparseDecodeFeatures::HEAD_DIM_576,
         SparseDecodeFeatures::ATTN_SINK,
@@ -351,6 +353,8 @@ sparse_decode_fwd(
     std::vector<SparseDecodeFeatures> features;
     if (h_q == 64) {
         features.push_back(SparseDecodeFeatures::HEAD_64);
+    } else if (h_q == 96) {
+        features.push_back(SparseDecodeFeatures::HEAD_96);
     } else if (h_q == 128) {
         features.push_back(SparseDecodeFeatures::HEAD_128);
     } else {

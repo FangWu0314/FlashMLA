@@ -76,7 +76,7 @@ def flash_mla_with_kvcache(
 
     Arguments:
         q: (batch_size, seq_len_q, num_heads_q, head_dim). bfloat16. `head_dim` must be 512 and
-                `num_heads_q` must be 64 or 128, or `head_dim` must be 576 (K3.1) and `num_heads_q` must be 128.
+                `num_heads_q` must be 64 or 128, or `head_dim` must be 576 (K3.1) and `num_heads_q` must be 96 or 128.
         k_cache: (num_blocks, page_block_size, num_heads_k, bytes_per_token).
                 dtype must be torch.float8_e4m3fn, torch.int8 or torch.uint8, and `num_heads_k`
                 must be 1 (only MQA is supported).
@@ -200,7 +200,8 @@ def flash_mla_sparse_fwd(
     Sparse attention prefill kernel
 
     Args:
-        q: [s_q, h_q, d_qk], bfloat16. `d_qk` must be 512 and `h_q` must be 64 or 128.
+        q: [s_q, h_q, d_qk], bfloat16. `d_qk` must be 512 and `h_q` must be 64 or 128, or `d_qk` must be 576
+                (Kimi K3.1: 512 NoPE + 64 RoPE) and `h_q` must be 96 or 128.
         kv: [s_kv, h_kv, d_qk], bfloat16
         indices: [s_q, h_kv, topk], int32. Invalid indices should be set to -1 or numbers >= s_kv
         sm_scale: float

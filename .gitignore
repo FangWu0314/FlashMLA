@@ -12,3 +12,5 @@ compile_commands.json
 /dev
 /.clangd
 /profiling
+# CUTLASS downloaded by setup.py where the submodule is absent (a vendored copy)
+/csrc/3rdparty/cutlass/
