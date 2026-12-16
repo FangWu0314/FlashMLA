@@ -20,6 +20,14 @@ API_SOURCES = [
     "csrc/api/fused_norm_rope_attn_rope_cast_fwd.cpp",
 ]
 
+# CUTLASS (headers only). In a git checkout of this repository it is the `csrc/3rdparty/cutlass` submodule. Where
+# the submodule is not there, e.g. when these sources are vendored into another repository without submodules, the
+# build downloads the same commit into that directory, or `FLASH_MLA_CUTLASS_DIR` names a CUTLASS tree to use instead.
+# `GITHUB_ARTIFACTORY` replaces github.com in the download URL (a mirror). Keep CUTLASS_COMMIT equal to the
+# submodule's commit: `check_cutlass_pin()` fails the build in a git checkout where they differ.
+CUTLASS_COMMIT = "4faf1a1568cf1e4ad8ff71846a13e16f2a6a6f6b"     # v4.3.5
+CUTLASS_DIR = THIS_DIR / "csrc" / "3rdparty" / "cutlass"
+
 # The extension modules, one per build platform
 EXT_NAME_CUDA = "flash_mla.cuda"
 EXT_NAME_ASCEND = "flash_mla.npu"
@@ -105,6 +113,78 @@ def get_nvcc_thread_args():
     return ["--threads", nvcc_threads]
 
 
+def is_own_git_checkout() -> bool:
+    """True when THIS_DIR is the top level of a git work tree (not a directory inside another repository)."""
+    try:
+        top = subprocess.check_output(
+            ["git", "rev-parse", "--show-toplevel"], cwd=THIS_DIR, stderr=subprocess.DEVNULL
+        ).decode().strip()
+    except Exception:
+        return False
+    return Path(top).resolve() == THIS_DIR
+
+
+def check_cutlass_pin() -> None:
+    if not is_own_git_checkout():
+        return
+    try:
+        pinned = subprocess.check_output(
+            ["git", "rev-parse", "HEAD:csrc/3rdparty/cutlass"], cwd=THIS_DIR, stderr=subprocess.DEVNULL
+        ).decode().strip()
+    except Exception:
+        return
+    assert pinned == CUTLASS_COMMIT, \
+        f"CUTLASS_COMMIT in setup.py ({CUTLASS_COMMIT}) differs from the csrc/3rdparty/cutlass submodule ({pinned})"
+
+
+def download_cutlass(dest: Path) -> None:
+    """Fetch the include/ and tools/util/include/ trees of CUTLASS_COMMIT into `dest`."""
+    import shutil
+    import tarfile
+    import tempfile
+    import urllib.request
+
+    mirror = os.environ.get("GITHUB_ARTIFACTORY", "github.com")
+    url = f"https://{mirror}/NVIDIA/cutlass/archive/{CUTLASS_COMMIT}.tar.gz"
+    print(f"Downloading the CUTLASS headers at {CUTLASS_COMMIT[:10]} from {url}")
+    keep = ("include/", "tools/util/include/")
+    extract_kwargs = {"filter": "data"} if hasattr(tarfile, "data_filter") else {}
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    tmp = Path(tempfile.mkdtemp(prefix=".cutlass-", dir=dest.parent))
+    try:
+        with urllib.request.urlopen(url, timeout=600) as resp, tarfile.open(fileobj=resp, mode="r|gz") as tar:
+            for member in tar:
+                rel = member.name.partition("/")[2]    # "cutlass-<commit>/<path>"
+                if not rel.startswith(keep) or not (member.isfile() or member.isdir()):
+                    continue
+                member.name = rel
+                tar.extract(member, tmp, **extract_kwargs)
+        if not (tmp / "include" / "cutlass" / "cutlass.h").is_file():
+            raise RuntimeError(f"{url} has no include/cutlass/cutlass.h")
+        (tmp / "COMMIT").write_text(CUTLASS_COMMIT + "\n")
+        if dest.exists():
+            dest.rmdir()    # only ever the empty mount point of an uninitialized submodule
+        tmp.rename(dest)
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
+def get_cutlass_include_dirs() -> list:
+    override = os.environ.get("FLASH_MLA_CUTLASS_DIR")
+    root = Path(override).resolve() if override else CUTLASS_DIR
+    if not (root / "include" / "cutlass" / "cutlass.h").is_file():
+        if override:
+            raise RuntimeError(f"FLASH_MLA_CUTLASS_DIR={override} has no include/cutlass/cutlass.h")
+        if CUTLASS_DIR.exists() and any(CUTLASS_DIR.iterdir()):
+            raise RuntimeError(
+                f"{CUTLASS_DIR} exists but has no include/cutlass/cutlass.h: "
+                "run `git submodule update --init`, or remove it to download CUTLASS"
+            )
+        download_cutlass(CUTLASS_DIR)
+    print(f"CUTLASS headers: {root}")
+    return [root / "include", root / "tools" / "util" / "include"]
+
+
 # `flash_mla/__init__.py` needs to know which platform this build targets and the exact file
 # name of the extension (which depends on the CPython ABI tag), so the build records both in a
 # generated module instead of having the package guess at import time.
@@ -152,6 +232,8 @@ def build_on_cuda_platform():
     # NOTE The "CUDA_HOME" here is not necessarily from the `CUDA_HOME` environment variable.
     # For more details, see `torch/utils/cpp_extension.py`
     assert CUDA_HOME is not None, "PyTorch must be compiled with CUDA support"
+    check_cutlass_pin()
+    cutlass_include_dirs = get_cutlass_include_dirs()
     nvcc_version = subprocess.check_output(
         [os.path.join(CUDA_HOME, "bin", "nvcc"), "--version"], stderr=subprocess.STDOUT
     ).decode("utf-8")
@@ -234,8 +316,7 @@ def build_on_cuda_platform():
             },
             include_dirs=[
                 THIS_DIR / "csrc",
-                THIS_DIR / "csrc" / "3rdparty" / "cutlass" / "include",
-                THIS_DIR / "csrc" / "3rdparty" / "cutlass" / "tools" / "util" / "include",
+                *cutlass_include_dirs,
                 THIS_DIR / "csrc" / "3rdparty" / "kerutils" / "include",
                 Path(CUDA_HOME) / "targets" / "x86_64-linux" / "include" / "cccl",    # for cuda/std headers in CUDA 13+
                 Path(CUDA_HOME) / "targets" / "sbsa-linux" / "include" / "cccl",
@@ -353,13 +434,19 @@ def get_build_target_platform() -> str:
 
 
 def get_version() -> str:
-    try:
-        rev = "+" + subprocess.check_output(
-            ["git", "rev-parse", "--short", "HEAD"], cwd=THIS_DIR, stderr=subprocess.DEVNULL
-        ).decode("ascii").rstrip()
-    except Exception:
-        rev = ""
-    return "1.0.0" + rev
+    # The revision of these sources: HEAD in a git checkout of this repository, else the REVISION file that a
+    # vendored copy carries (the enclosing repository's commit says nothing about these sources).
+    rev = ""
+    if is_own_git_checkout():
+        try:
+            rev = subprocess.check_output(
+                ["git", "rev-parse", "--short", "HEAD"], cwd=THIS_DIR, stderr=subprocess.DEVNULL
+            ).decode("ascii").rstrip()
+        except Exception:
+            pass
+    elif (THIS_DIR / "REVISION").is_file():
+        rev = (THIS_DIR / "REVISION").read_text().split()[0][:7]
+    return "1.0.0" + ("+" + rev if rev else "")
 
 
 def main():
